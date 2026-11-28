@@ -4,10 +4,11 @@
 // form (palette when <=256 colours, grey / grey+alpha when every pixel is
 // grey, RGB when opaque, RGBA otherwise, or a tRNS key when there is a
 // single fully-transparent value), choose each row's filter by the
-// minimum-sum heuristic (with a brute-force refinement of the winning
-// form), and deflate the winner at level 9, keeping the smallest of the
-// default / filtered strategies and of level 9 with a forced new block
-// every 180 / 90 / 45 rows (Z_SYNC_FLUSH, local Huffman tables).
+// minimum-sum heuristic (with brute-force refinements of the winning
+// form, including a level-9 per-row trial where no fixed filter
+// dominates), and deflate the winner with the smallest of a spread of
+// zlib settings and forced block splits (Z_SYNC_FLUSH and Z_BLOCK,
+// default and filtered strategies, several row granularities).
 // Deterministic: no clock, no randomness,
 // no environment reads; the same input always yields the same bytes.
 
@@ -16,13 +17,15 @@ import { join } from 'node:path';
 import { constants, createDeflate, deflateSync, inflateSync } from 'node:zlib';
 
 // Deflate `data` as one zlib stream, forcing a new deflate block every
-// `rowsPerBlock` rows (Z_SYNC_FLUSH keeps the 32 KiB dictionary, so
-// matches still span blocks; each block just gets its own Huffman table,
-// which adapts to the screen region it covers). Deterministic: the flush
-// points are fixed by the data size, never by the clock.
-function deflateFlush(data, stridePlus, rowsPerBlock, level = 9) {
+// `rowsPerBlock` rows (the flush kind picks how the block ends:
+// Z_SYNC_FLUSH keeps the 32 KiB dictionary and emits an empty stored
+// block as a marker, Z_BLOCK ends the block with no marker bytes, so
+// each block just gets its own Huffman table, which adapts to the screen
+// region it covers). Deterministic: the flush points are fixed by the
+// data size, never by the clock.
+function deflateFlush(data, stridePlus, rowsPerBlock, level = 9, memLevel = 9, strategy = constants.Z_DEFAULT_STRATEGY, flushKind = constants.Z_SYNC_FLUSH) {
   return new Promise((resolve, reject) => {
-    const d = createDeflate({ level, memLevel: 9 });
+    const d = createDeflate({ level, memLevel, strategy });
     const chunks = [];
     d.on('data', (c) => chunks.push(c));
     d.on('error', reject);
@@ -35,7 +38,7 @@ function deflateFlush(data, stridePlus, rowsPerBlock, level = 9) {
       const chunk = data.subarray(at, end);
       at = end;
       d.write(chunk, () => {
-        if (at < data.length) d.flush(constants.Z_SYNC_FLUSH, step);
+        if (at < data.length) d.flush(flushKind, step);
         else d.end();
       });
     };
@@ -348,7 +351,11 @@ function pairsOf(row, seen, stamp) {
   return n;
 }
 
-// choice: fixed filter 0..4, 'minsum', 'pairs', or 'brute' (per-row zlib trial).
+// choice: fixed filter 0..4, 'minsum', 'pairs', or 'brute' (per-row zlib
+// trial at level 4) / 'brute9' (same trial at level 9: slower, but its
+// cost model matches the final level-9 deflate, so on rich / alpha /
+// grey images where a fixed filter does not dominate it picks better
+// rows than the level-4 trial).
 function filtered(samples, width, height, bpp, choice) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
@@ -378,7 +385,8 @@ function filtered(samples, width, height, bpp, choice) {
       else if (choice === 'pairs') cost = pairsOf(trial[t].subarray(1), seen, ++stamp);
       else {
         const before = raw.subarray(Math.max(0, at - 32768), at);
-        cost = deflateSync(trial[t], before.length === 0 ? { level: 4, memLevel: 9 } : { level: 4, memLevel: 9, dictionary: before }).length;
+        const level = choice === 'brute9' ? 9 : 4;
+        cost = deflateSync(trial[t], before.length === 0 ? { level, memLevel: 9 } : { level, memLevel: 9, dictionary: before }).length;
       }
       if (cost < best) { best = cost; type = t; }
     }
@@ -404,6 +412,7 @@ function pngOfForm(width, height, form, idat) {
 
 async function encodeImage(rgba, width, height) {
   let best = null;
+  let bestChoice = null;
   for (const form of formsOf(rgba)) {
     const overhead = chunkBytes(form);
     for (const choice of form.filters) {
@@ -412,43 +421,65 @@ async function encodeImage(rgba, width, height) {
       const bytes = zlib.length + overhead;
       if (best === null || bytes < best.bytes) {
         best = { form, data, bytes };
+        bestChoice = choice;
       }
     }
   }
-  // Brute-force refinement of the winning form only.
-  const bruteData = filtered(best.form.samples, width, height, best.form.bpp, 'brute');
-  const bruteZlib = deflateSync(bruteData, SCREEN);
-  if (bruteZlib.length + chunkBytes(best.form) < best.bytes) {
-    best = { form: best.form, data: bruteData, bytes: bruteZlib.length + chunkBytes(best.form) };
+  // Level-9 brute refinement: the same per-row trial, but the trial
+  // deflate runs at level 9, matching the final encoder. It only pays
+  // off when no fixed filter dominates (rich / alpha / grey images
+  // whose screen winner is a heuristic); on flat images and on images
+  // where filter 0 wins outright it loses, and on palette images it
+  // loses too, so it is skipped there — the gate is the screen winner.
+  // The screen (level-6) score can mis-rank the two datasets, so the
+  // choice between the screen winner and the level-9 trial is made by
+  // a mini final: two forced-block deflates on each, keep the smaller.
+  if (best.form.colourType !== 3 && bestChoice !== 0) {
+    const b9Data = filtered(best.form.samples, width, height, best.form.bpp, 'brute9');
+    const stridePlus0 = width * best.form.bpp + 1;
+    const mini = async (data) => {
+      const a = await deflateFlush(data, stridePlus0, 105, 9, 9, constants.Z_DEFAULT_STRATEGY, constants.Z_SYNC_FLUSH);
+      const b = await deflateFlush(data, stridePlus0, 36, 9, 9, constants.Z_DEFAULT_STRATEGY, constants.Z_SYNC_FLUSH);
+      return Math.min(a.length, b.length);
+    };
+    if ((await mini(b9Data)) < (await mini(best.data))) {
+      best = { form: best.form, data: b9Data, bytes: best.bytes };
+      bestChoice = 'brute9';
+    }
   }
-  // Final deflate: level 9 is not always smaller than level 6 for this
-  // data, so try both levels (and the filtered strategy at level 9) and
-  // keep the smallest file. Also try level 9 with a forced new block
-  // every 180 / 90 / 45 rows (local Huffman tables); the flush points are
-  // fixed, so the result is deterministic.
+  // Final deflate: try a spread of zlib settings and block splits and
+  // keep the smallest file. The block splits (a forced new block every
+  // N rows, dictionary kept) give each screen region its own Huffman
+  // table; Z_BLOCK ends a block without the empty-stored-block marker
+  // that Z_SYNC_FLUSH emits, so it is a few bytes cheaper per split.
+  // The filtered strategy plus splits wins big on rich RGB images.
+  // The candidate list is fixed, so the result is deterministic.
   let bestPng = null;
   let bestBytes = Infinity;
+  const consider = (z) => {
+    const total = z.length + chunkBytes(best.form);
+    if (total < bestBytes) {
+      bestBytes = total;
+      bestPng = pngOfForm(width, height, best.form, z);
+    }
+  };
   for (const opts of [
-    { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
     { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
     { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
-    { level: 9, memLevel: 9, strategy: constants.Z_RLE },
   ]) {
-    const z = deflateSync(best.data, opts);
-    const total = z.length + chunkBytes(best.form);
-    if (total < bestBytes) {
-      bestBytes = total;
-      bestPng = pngOfForm(width, height, best.form, z);
-    }
+    consider(deflateSync(best.data, opts));
   }
   const stridePlus = width * best.form.bpp + 1;
-  for (const [rowsPerBlock, level] of [[180, 9], [120, 9], [90, 9], [60, 9], [45, 9], [180, 6], [90, 6]]) {
-    const z = await deflateFlush(best.data, stridePlus, rowsPerBlock, level);
-    const total = z.length + chunkBytes(best.form);
-    if (total < bestBytes) {
-      bestBytes = total;
-      bestPng = pngOfForm(width, height, best.form, z);
-    }
+  const SYNC = constants.Z_SYNC_FLUSH;
+  const BLOCK = constants.Z_BLOCK;
+  const DEF = constants.Z_DEFAULT_STRATEGY;
+  const FIL = constants.Z_FILTERED;
+  for (const [rowsPerBlock, level, memLevel, strategy, flushKind] of [
+    [105, 9, 9, DEF, SYNC],
+    [120, 9, 9, FIL, SYNC],
+    [90, 9, 9, DEF, BLOCK], [60, 9, 9, DEF, BLOCK],
+  ]) {
+    consider(await deflateFlush(best.data, stridePlus, rowsPerBlock, level, memLevel, strategy, flushKind));
   }
   return bestPng;
 }
